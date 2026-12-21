@@ -1,11 +1,11 @@
-﻿#pragma semicolon 1
+#pragma semicolon 1
 #pragma newdecls required
 
 #include <sourcemod>
 #include <sdktools>
 #include <cstrike>
 
-#define PLUGIN_VERSION "1.5.0"
+#define PLUGIN_VERSION "1.6.0"
 
 public Plugin myinfo =
 {
@@ -168,25 +168,16 @@ public Action OnPlayerRunCmd(int c, int &buttons, int &impulse, float vel[3], fl
         return Plugin_Continue;
     }
 
-    // Snap the view onto the target's head and compensate the engine's 2x recoil punch.
+    // Snap the view onto the target's head. Recoil (punch) and weapon inaccuracy are
+    // zeroed for this tick so the shot goes exactly along the view: onto the head.
+    ZeroRecoil(c, gun);
     float dir[3];
     MakeVectorFromPoints(eye, point, dir);
     GetVectorAngles(dir, angles);
     angles[2] = 0.0;
-    // Normalize unsigned pitch before recoil compensation and clamping.
+    // Normalize unsigned pitch before clamping.
     while (angles[0] > 180.0) angles[0] -= 360.0;
     while (angles[0] < -180.0) angles[0] += 360.0;
-    float punch[3];
-    if (HasEntProp(c, Prop_Send, "m_vecPunchAngle"))
-    {
-        GetEntPropVector(c, Prop_Send, "m_vecPunchAngle", punch);
-    }
-    else if (HasEntProp(c, Prop_Data, "m_vecPunchAngle"))
-    {
-        GetEntPropVector(c, Prop_Data, "m_vecPunchAngle", punch);
-    }
-    angles[0] -= 2.0 * punch[0];
-    angles[1] -= 2.0 * punch[1];
     if (angles[0] > 89.0) angles[0] = 89.0;
     if (angles[0] < -89.0) angles[0] = -89.0;
     while (angles[1] > 180.0) angles[1] -= 360.0;
@@ -196,3 +187,32 @@ public Action OnPlayerRunCmd(int c, int &buttons, int &impulse, float vel[3], fl
     return Plugin_Changed;
 }
 
+// Only called while the aim key is held and a target is locked.
+void ZeroRecoil(int c, int gun)
+{
+    float zero[3] = {0.0, 0.0, 0.0};
+    if (HasEntProp(c, Prop_Send, "m_vecPunchAngle"))
+    {
+        SetEntPropVector(c, Prop_Send, "m_vecPunchAngle", zero);
+    }
+    else if (HasEntProp(c, Prop_Data, "m_vecPunchAngle"))
+    {
+        SetEntPropVector(c, Prop_Data, "m_vecPunchAngle", zero);
+    }
+    if (HasEntProp(c, Prop_Send, "m_vecPunchAngleVel"))
+    {
+        SetEntPropVector(c, Prop_Send, "m_vecPunchAngleVel", zero);
+    }
+    else if (HasEntProp(c, Prop_Data, "m_vecPunchAngleVel"))
+    {
+        SetEntPropVector(c, Prop_Data, "m_vecPunchAngleVel", zero);
+    }
+    if (HasEntProp(gun, Prop_Send, "m_fAccuracyPenalty"))
+    {
+        SetEntPropFloat(gun, Prop_Send, "m_fAccuracyPenalty", 0.0);
+    }
+    if (HasEntProp(gun, Prop_Send, "m_iShotsFired"))
+    {
+        SetEntProp(gun, Prop_Send, "m_iShotsFired", 0);
+    }
+}
