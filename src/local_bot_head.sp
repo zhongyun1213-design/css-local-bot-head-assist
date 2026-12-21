@@ -1,116 +1,35 @@
-#pragma semicolon 1
+﻿#pragma semicolon 1
 #pragma newdecls required
 
 #include <sourcemod>
 #include <sdktools>
-#include <sdkhooks>
 #include <cstrike>
 
-#define PLUGIN_VERSION "1.4.0"
+#define PLUGIN_VERSION "1.5.0"
 
 public Plugin myinfo =
 {
     name = "Local BOT Head Assist",
     author = "Codex",
-    description = "One arcade headshot per shot for bots and players",
+    description = "Aim assist: locks the visible enemy head nearest the crosshair; real weapon damage",
     version = PLUGIN_VERSION,
     url = "https://github.com/zhongyun1213-design/css-local-bot-head-assist"
 };
 
-float startDir[MAXPLAYERS+1][3], nextHit[MAXPLAYERS+1];
-int syntheticVictim, syntheticAttacker;
 bool held[MAXPLAYERS+1];
-int selected[MAXPLAYERS+1], shotTick[MAXPLAYERS+1];
+int locked[MAXPLAYERS+1];   // userid of the currently locked target (0 = none)
 
 public void OnPluginStart()
 {
     RegConsoleCmd("+sm_bot_head", Down);
     RegConsoleCmd("-sm_bot_head", Up);
     HookEvent("round_start", Reset);
-    HookEvent("player_death", Death, EventHookMode_Pre);
-    HookEvent("weapon_fire", Fired);
-    for (int i = 1; i <= MaxClients; i++)
-    {
-        if (IsClientInGame(i))
-        {
-            SDKHook(i, SDKHook_OnTakeDamage, Damage);
-        }
-    }
-}
-
-public void OnClientPutInServer(int c)
-{
-    SDKHook(c, SDKHook_OnTakeDamage, Damage);
-}
-
-public Action Damage(int victim, int &attacker, int &inflictor, float &damage, int &type)
-{
-    // While the key is held and a target is selected, suppress the normal bullet
-    // damage: the shot is resolved by Fired() as one arcade headshot.
-    if (!syntheticVictim && attacker > 0 && attacker <= MaxClients && held[attacker]
-        && (type & DMG_BULLET) != 0
-        && (selected[attacker] != 0 || shotTick[attacker] == GetGameTickCount()))
-    {
-        return Plugin_Handled;
-    }
-    return Plugin_Continue;
-}
-
-public void Fired(Event event, const char[] name, bool dontBroadcast)
-{
-    int c = GetClientOfUserId(event.GetInt("userid"));
-    if (c <= 0 || !held[c] || !IsPlayerAlive(c))
-    {
-        return;
-    }
-    int target = GetClientOfUserId(selected[c]);
-    selected[c] = 0;
-    if (target > 0)
-    {
-        shotTick[c] = GetGameTickCount();
-    }
-    // Targets may be BOTs or real players; only living enemies on a real team count.
-    if (target <= 0 || !IsClientInGame(target) || !IsPlayerAlive(target) || GetClientTeam(target) == GetClientTeam(c))
-    {
-        return;
-    }
-    int gun = GetEntPropEnt(c, Prop_Send, "m_hActiveWeapon");
-    if (gun <= MaxClients || !IsValidEntity(gun))
-    {
-        return;
-    }
-    float eye[3], point[3];
-    GetClientEyePosition(c, eye);
-    GetClientEyePosition(target, point);
-    point[2] -= 2.0;
-    Handle tr = TR_TraceRayFilterEx(eye, point, MASK_SHOT, RayType_EndPoint, Filter, c);
-    bool visible = TR_GetEntityIndex(tr) == target || TR_GetFraction(tr) > 0.99;
-    delete tr;
-    if (!visible)
-    {
-        return;
-    }
-    char cls[64];
-    GetEdictClassname(gun, cls, sizeof(cls));
-    syntheticVictim = target;
-    syntheticAttacker = c;
-    SDKHooks_TakeDamage(target, gun, c, 10000.0, DMG_BULLET | CS_DMG_HEADSHOT, gun, NULL_VECTOR, point);
-    syntheticVictim = 0;
-    syntheticAttacker = 0;
-    LogMessage("HEADSHOT attacker=%N(%d) victim=%N(%d) bot=%d gun=%s", c, c, target, target, IsFakeClient(target) ? 1 : 0, cls);
-}
-
-public void Death(Event e, const char[] n, bool b)
-{
-    if (syntheticVictim && GetClientOfUserId(e.GetInt("userid")) == syntheticVictim && GetClientOfUserId(e.GetInt("attacker")) == syntheticAttacker)
-    {
-        e.SetBool("headshot", true);
-    }
 }
 
 public void OnClientDisconnect(int client)
 {
     held[client] = false;
+    locked[client] = 0;
 }
 
 public void Reset(Event e, const char[] n, bool b)
@@ -118,6 +37,7 @@ public void Reset(Event e, const char[] n, bool b)
     for (int i = 1; i <= MaxClients; i++)
     {
         held[i] = false;
+        locked[i] = 0;
     }
 }
 
@@ -126,11 +46,8 @@ public Action Down(int c, int a)
     if (c > 0 && !IsFakeClient(c))
     {
         held[c] = true;
-        float ang[3];
-        GetClientEyeAngles(c, ang);
-        GetAngleVectors(ang, startDir[c], NULL_VECTOR, NULL_VECTOR);
-        nextHit[c] = 0.0;
-        LogMessage("CHAIN press client=%d", c);
+        locked[c] = 0;
+        LogMessage("AIM press client=%N(%d)", c, c);
     }
     return Plugin_Handled;
 }
@@ -140,7 +57,7 @@ public Action Up(int c, int a)
     if (c > 0)
     {
         held[c] = false;
-        selected[c] = 0;
+        locked[c] = 0;
     }
     return Plugin_Handled;
 }
@@ -150,13 +67,72 @@ public bool Filter(int entity, int mask, any client)
     return entity != client;
 }
 
+// A target is usable while it is a living enemy, inside the current view frustum
+// ("on screen"), and has a clear line of sight from the player's eyes.
+bool CanTarget(int c, int t, const float eye[3], const float fwd[3], const float right[3], const float up[3], float point[3])
+{
+    if (t <= 0 || t > MaxClients || t == c || !IsClientInGame(t) || !IsPlayerAlive(t))
+    {
+        return false;
+    }
+    int team = GetClientTeam(t);
+    if (team < 2 || team == GetClientTeam(c))
+    {
+        return false;
+    }
+    GetClientEyePosition(t, point);
+    point[2] -= 2.0;
+
+    // On-screen test: project the head point onto the view axes.
+    // 90 deg horizontal FOV at 4:3 (tan 45 = 1.0), vertical ~74 deg (tan 36.87 = 0.75).
+    float dir[3];
+    MakeVectorFromPoints(eye, point, dir);
+    float z = GetVectorDotProduct(dir, fwd);
+    if (z <= 0.0)
+    {
+        return false;
+    }
+    float x = GetVectorDotProduct(dir, right);
+    float y = GetVectorDotProduct(dir, up);
+    if (FloatAbs(x) > z * 1.0 || FloatAbs(y) > z * 0.75)
+    {
+        return false;
+    }
+
+    Handle tr = TR_TraceRayFilterEx(eye, point, MASK_SHOT, RayType_EndPoint, Filter, c);
+    bool visible = TR_GetEntityIndex(tr) == t || TR_GetFraction(tr) > 0.99;
+    delete tr;
+    return visible;
+}
+
+// Pick the visible on-screen enemy whose head is closest to the crosshair.
+int PickTarget(int c, const float eye[3], const float fwd[3], const float right[3], const float up[3], float bestPoint[3])
+{
+    int best = 0;
+    float bestDot = -2.0;
+    float point[3], dir[3];
+    for (int i = 1; i <= MaxClients; i++)
+    {
+        if (!CanTarget(c, i, eye, fwd, right, up, point))
+        {
+            continue;
+        }
+        MakeVectorFromPoints(eye, point, dir);
+        NormalizeVector(dir, dir);
+        float dot = GetVectorDotProduct(fwd, dir);
+        if (dot > bestDot)
+        {
+            bestDot = dot;
+            best = i;
+            bestPoint = point;
+        }
+    }
+    return best;
+}
+
 public Action OnPlayerRunCmd(int c, int &buttons, int &impulse, float vel[3], float angles[3], int &weapon)
 {
     if (!held[c] || IsFakeClient(c) || !IsPlayerAlive(c) || GetClientTeam(c) < 2)
-    {
-        return Plugin_Continue;
-    }
-    if (GetGameTime() < nextHit[c])
     {
         return Plugin_Continue;
     }
@@ -171,56 +147,35 @@ public Action OnPlayerRunCmd(int c, int &buttons, int &impulse, float vel[3], fl
     {
         return Plugin_Continue;
     }
-    float eye[3], viewDir[3], point[3], dir[3], bestPoint[3], score = -2.0;
+
+    float eye[3], fwd[3], right[3], up[3], point[3];
     GetClientEyePosition(c, eye);
-    GetAngleVectors(angles, viewDir, NULL_VECTOR, NULL_VECTOR);
-    bool found = false;
-    int target = 0;
-    // Any living enemy on a real team counts: BOTs and real players alike.
-    for (int i = 1; i <= MaxClients; i++)
+    GetAngleVectors(angles, fwd, right, up);
+
+    int target = GetClientOfUserId(locked[c]);
+    // Keep the locked target until it dies, is hidden, or leaves the screen.
+    if (!CanTarget(c, target, eye, fwd, right, up, point))
     {
-        if (!IsClientInGame(i) || !IsPlayerAlive(i) || GetClientTeam(i) < 2 || GetClientTeam(i) == GetClientTeam(c))
+        target = PickTarget(c, eye, fwd, right, up, point);
+        locked[c] = target > 0 ? GetClientUserId(target) : 0;
+        if (target > 0)
         {
-            continue;
-        }
-        GetClientEyePosition(i, point);
-        point[2] -= 2.0;
-        Handle trace = TR_TraceRayFilterEx(eye, point, MASK_SHOT, RayType_EndPoint, Filter, c);
-        bool visible = TR_GetEntityIndex(trace) == i || TR_GetFraction(trace) > 0.99;
-        delete trace;
-        if (!visible)
-        {
-            continue;
-        }
-        MakeVectorFromPoints(eye, point, dir);
-        NormalizeVector(dir, dir);
-        // Stay inside the original on-screen cone; never turn around for hidden targets.
-        if (GetVectorDotProduct(startDir[c], dir) < 0.707107)
-        {
-            continue;
-        }
-        float dot = GetVectorDotProduct(viewDir, dir);
-        if (dot > score)
-        {
-            score = dot;
-            bestPoint = point;
-            found = true;
-            target = i;
+            LogMessage("AIM lock attacker=%N(%d) victim=%N(%d) bot=%d", c, c, target, target, IsFakeClient(target) ? 1 : 0);
         }
     }
-    if (!found)
+    if (target <= 0)
     {
-        selected[c] = 0;
         return Plugin_Continue;
     }
-    selected[c] = GetClientUserId(target);
-    MakeVectorFromPoints(eye, bestPoint, dir);
+
+    // Snap the view onto the target's head and compensate the engine's 2x recoil punch.
+    float dir[3];
+    MakeVectorFromPoints(eye, point, dir);
     GetVectorAngles(dir, angles);
     angles[2] = 0.0;
     // Normalize unsigned pitch before recoil compensation and clamping.
     while (angles[0] > 180.0) angles[0] -= 360.0;
     while (angles[0] < -180.0) angles[0] += 360.0;
-    // CSS applies twice the player's punch angle to bullet direction.
     float punch[3];
     if (HasEntProp(c, Prop_Send, "m_vecPunchAngle"))
     {
@@ -240,3 +195,4 @@ public Action OnPlayerRunCmd(int c, int &buttons, int &impulse, float vel[3], fl
     TeleportEntity(c, NULL_VECTOR, angles, NULL_VECTOR);
     return Plugin_Changed;
 }
+
