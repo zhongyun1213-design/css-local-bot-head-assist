@@ -5,13 +5,13 @@
 #include <sdktools>
 #include <cstrike>
 
-#define PLUGIN_VERSION "1.7.0"
+#define PLUGIN_VERSION "1.8.0"
 
 public Plugin myinfo =
 {
     name = "Local BOT Head Assist",
     author = "Codex",
-    description = "Head-lock aim assist: manual key, plus auto-trigger when an enemy is under the crosshair (AWP auto-fires once per trigger); real weapon damage",
+    description = "Head-lock aim assist with auto trigger: an enemy under the crosshair auto head-locks and is auto-fired (AWP auto-scopes and fires one shot per trigger); manual key kept",
     version = PLUGIN_VERSION,
     url = "https://github.com/zhongyun1213-design/css-local-bot-head-assist"
 };
@@ -20,7 +20,12 @@ bool held[MAXPLAYERS+1];
 int locked[MAXPLAYERS+1];      // userid of the currently locked target (0 = none)
 bool autoMode[MAXPLAYERS+1];   // lock was started by the auto trigger (not the manual key)
 bool awpShotDone[MAXPLAYERS+1];
+bool awpScopeSent[MAXPLAYERS+1];
 float scopedSince[MAXPLAYERS+1];
+
+bool autoAttackDown[MAXPLAYERS+1];      // our ClientCommand +attack is currently held
+float autoFireNextToggle[MAXPLAYERS+1];
+bool autoFireLogged[MAXPLAYERS+1];
 
 ConVar g_cvAutoTrigger;
 
@@ -29,7 +34,19 @@ public void OnPluginStart()
     RegConsoleCmd("+sm_bot_head", Down);
     RegConsoleCmd("-sm_bot_head", Up);
     HookEvent("round_start", Reset);
-    g_cvAutoTrigger = CreateConVar("sm_bot_head_autotrigger", "1", "Auto trigger: when an enemy is under the crosshair, automatically head-lock; AWP auto-fires one shot per trigger (1 = on, 0 = off)", FCVAR_NONE, true, 0.0, true, 1.0);
+    g_cvAutoTrigger = CreateConVar("sm_bot_head_autotrigger", "1", "Auto trigger: when an enemy is under the crosshair, auto head-lock and auto fire; AWP auto-scopes and fires one shot per trigger (1 = on, 0 = off)", FCVAR_NONE, true, 0.0, true, 1.0);
+}
+
+void StopAutoFire(int c)
+{
+    if (autoAttackDown[c])
+    {
+        autoAttackDown[c] = false;
+        if (c > 0 && IsClientInGame(c))
+        {
+            ClientCommand(c, "-attack");
+        }
+    }
 }
 
 public void OnClientDisconnect(int client)
@@ -38,16 +55,21 @@ public void OnClientDisconnect(int client)
     locked[client] = 0;
     autoMode[client] = false;
     awpShotDone[client] = false;
+    awpScopeSent[client] = false;
+    autoAttackDown[client] = false;
 }
 
 public void Reset(Event e, const char[] n, bool b)
 {
     for (int i = 1; i <= MaxClients; i++)
     {
+        StopAutoFire(i);
         held[i] = false;
         locked[i] = 0;
         autoMode[i] = false;
         awpShotDone[i] = false;
+        awpScopeSent[i] = false;
+        autoFireLogged[i] = false;
     }
 }
 
@@ -59,6 +81,7 @@ public Action Down(int c, int a)
         locked[c] = 0;
         autoMode[c] = false;
         awpShotDone[c] = false;
+        awpScopeSent[c] = false;
         LogMessage("AIM press client=%N(%d)", c, c);
     }
     return Plugin_Handled;
@@ -72,6 +95,8 @@ public Action Up(int c, int a)
         locked[c] = 0;
         autoMode[c] = false;
         awpShotDone[c] = false;
+        awpScopeSent[c] = false;
+        autoAttackDown[c] = false;
     }
     return Plugin_Handled;
 }
@@ -198,13 +223,36 @@ bool IsScoped(int c)
     return false;
 }
 
+// Full-auto weapons: holding +attack fires continuously. All other non-AWP
+// weapons (pistols, pump shotgun, bolt/scoped rifles...) are pulsed.
+bool IsAutoWeapon(const char[] cls)
+{
+    static const char autoList[][] =
+    {
+        "weapon_ak47", "weapon_m4a1", "weapon_aug", "weapon_sg552", "weapon_galil", "weapon_famas",
+        "weapon_mp5navy", "weapon_tmp", "weapon_p90", "weapon_mac10", "weapon_ump45",
+        "weapon_m249", "weapon_xm1014"
+    };
+    for (int i = 0; i < sizeof(autoList); i++)
+    {
+        if (StrEqual(cls, autoList[i]))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 public Action OnPlayerRunCmd(int c, int &buttons, int &impulse, float vel[3], float angles[3], int &weapon)
 {
     if (IsFakeClient(c) || !IsPlayerAlive(c) || GetClientTeam(c) < 2)
     {
+        StopAutoFire(c);
         locked[c] = 0;
         autoMode[c] = false;
         awpShotDone[c] = false;
+        awpScopeSent[c] = false;
+        autoFireLogged[c] = false;
         return Plugin_Continue;
     }
     // Track how long the player has been zoomed: firing during the zoom-in
@@ -225,9 +273,12 @@ public Action OnPlayerRunCmd(int c, int &buttons, int &impulse, float vel[3], fl
     {
         if (autoMode[c])
         {
+            StopAutoFire(c);
             locked[c] = 0;
             autoMode[c] = false;
             awpShotDone[c] = false;
+            awpScopeSent[c] = false;
+            autoFireLogged[c] = false;
         }
         return Plugin_Continue;
     }
@@ -235,12 +286,14 @@ public Action OnPlayerRunCmd(int c, int &buttons, int &impulse, float vel[3], fl
     int gun = GetEntPropEnt(c, Prop_Send, "m_hActiveWeapon");
     if (gun <= MaxClients || !IsValidEntity(gun) || !HasEntProp(gun, Prop_Send, "m_iClip1"))
     {
+        StopAutoFire(c);
         return Plugin_Continue;
     }
     char classname[64];
     GetEntityClassname(gun, classname, sizeof(classname));
     if (StrContains(classname, "grenade") != -1 || StrEqual(classname, "weapon_flashbang") || StrEqual(classname, "weapon_smokegrenade") || StrEqual(classname, "weapon_c4") || StrEqual(classname, "weapon_knife"))
     {
+        StopAutoFire(c);
         return Plugin_Continue;
     }
 
@@ -252,7 +305,8 @@ public Action OnPlayerRunCmd(int c, int &buttons, int &impulse, float vel[3], fl
     if (manual)
     {
         // Manual key (MOUSE5): keep the old behaviour - keep/choose the nearest
-        // visible on-screen enemy.
+        // visible on-screen enemy. The player's own +attack drives the firing.
+        autoAttackDown[c] = false;
         autoMode[c] = false;
         if (!CanTarget(c, target, eye, fwd, right, up, point))
         {
@@ -270,9 +324,12 @@ public Action OnPlayerRunCmd(int c, int &buttons, int &impulse, float vel[3], fl
         // visible; otherwise wait for an enemy under the crosshair to trigger.
         if (!(autoMode[c] && target > 0 && CanTarget(c, target, eye, fwd, right, up, point)))
         {
+            StopAutoFire(c);
             autoMode[c] = false;
             locked[c] = 0;
             awpShotDone[c] = false;
+            awpScopeSent[c] = false;
+            autoFireLogged[c] = false;
             target = CrosshairEnemy(c, eye, fwd);
             if (target > 0 && CanTarget(c, target, eye, fwd, right, up, point))
             {
@@ -284,6 +341,7 @@ public Action OnPlayerRunCmd(int c, int &buttons, int &impulse, float vel[3], fl
     }
     if (target <= 0)
     {
+        StopAutoFire(c);
         return Plugin_Continue;
     }
 
@@ -302,15 +360,67 @@ public Action OnPlayerRunCmd(int c, int &buttons, int &impulse, float vel[3], fl
     while (angles[1] > 180.0) angles[1] -= 360.0;
     while (angles[1] < -180.0) angles[1] += 360.0;
 
-    // AWP: fire one shot per trigger (as soon as the weapon is ready). Only while
-    // scoped: an unscoped AWP has a huge fixed spread that no accuracy-penalty
-    // reset can remove, so firing unscoped would only waste the shot.
-    if (!manual && autoMode[c] && !awpShotDone[c] && StrEqual(classname, "weapon_awp") && IsScoped(c) && (GetGameTime() - scopedSince[c] >= 0.35) && WeaponCanFire(gun))
+    if (!manual && autoMode[c])
     {
-        awpShotDone[c] = true;
-        ClientCommand(c, "+attack");
-        CreateTimer(0.12, TimerReleaseAttack, GetClientUserId(c));
-        LogMessage("AUTO fire attacker=%N(%d) victim=%N(%d) weapon=%s", c, c, target, target, classname);
+        if (StrEqual(classname, "weapon_awp"))
+        {
+            // AWP: one shot per trigger. If not scoped yet, zoom in for the player
+            // first; only fire once the scope has settled.
+            StopAutoFire(c);
+            if (!IsScoped(c) && !awpScopeSent[c])
+            {
+                awpScopeSent[c] = true;
+                ClientCommand(c, "+attack2");
+                CreateTimer(0.06, TimerReleaseAttack2, GetClientUserId(c));
+                LogMessage("AUTO scope attacker=%N(%d) victim=%N(%d) weapon=%s", c, c, target, target, classname);
+            }
+            if (!awpShotDone[c] && IsScoped(c) && (GetGameTime() - scopedSince[c] >= 0.8) && WeaponCanFire(gun))
+            {
+                awpShotDone[c] = true;
+                ClientCommand(c, "+attack");
+                CreateTimer(0.12, TimerReleaseAttack, GetClientUserId(c));
+                LogMessage("AUTO fire attacker=%N(%d) victim=%N(%d) weapon=%s", c, c, target, target, classname);
+            }
+        }
+        else if (IsAutoWeapon(classname))
+        {
+            // Full-auto weapons: hold +attack until the lock ends (target dead / lost).
+            if (!autoAttackDown[c])
+            {
+                autoAttackDown[c] = true;
+                ClientCommand(c, "+attack");
+                if (!autoFireLogged[c])
+                {
+                    autoFireLogged[c] = true;
+                    LogMessage("AUTO fire attacker=%N(%d) victim=%N(%d) weapon=%s", c, c, target, target, classname);
+                }
+            }
+        }
+        else
+        {
+            // Semi-auto / bolt-action: release and press again in short cycles so
+            // every shot in the weapon's fire cadence is actually fired.
+            if (autoAttackDown[c])
+            {
+                if (GetGameTime() >= autoFireNextToggle[c])
+                {
+                    autoAttackDown[c] = false;
+                    ClientCommand(c, "-attack");
+                    autoFireNextToggle[c] = GetGameTime() + 0.025;
+                }
+            }
+            else if (GetGameTime() >= autoFireNextToggle[c])
+            {
+                autoAttackDown[c] = true;
+                ClientCommand(c, "+attack");
+                autoFireNextToggle[c] = GetGameTime() + 0.055;
+                if (!autoFireLogged[c])
+                {
+                    autoFireLogged[c] = true;
+                    LogMessage("AUTO fire attacker=%N(%d) victim=%N(%d) weapon=%s", c, c, target, target, classname);
+                }
+            }
+        }
     }
 
     TeleportEntity(c, NULL_VECTOR, angles, NULL_VECTOR);
@@ -323,6 +433,16 @@ public Action TimerReleaseAttack(Handle timer, any userid)
     if (c > 0 && IsClientInGame(c))
     {
         ClientCommand(c, "-attack");
+    }
+    return Plugin_Stop;
+}
+
+public Action TimerReleaseAttack2(Handle timer, any userid)
+{
+    int c = GetClientOfUserId(userid);
+    if (c > 0 && IsClientInGame(c))
+    {
+        ClientCommand(c, "-attack2");
     }
     return Plugin_Stop;
 }
@@ -354,5 +474,11 @@ void ZeroRecoil(int c, int gun)
     if (HasEntProp(gun, Prop_Send, "m_iShotsFired"))
     {
         SetEntProp(gun, Prop_Send, "m_iShotsFired", 0);
+    }
+    // CS:S keeps m_iShotsFired on the player (DT_CSLocalPlayerExclusive); it feeds
+    // the spread/recoil accumulation, so zero it too while locked.
+    if (HasEntProp(c, Prop_Send, "m_iShotsFired"))
+    {
+        SetEntProp(c, Prop_Send, "m_iShotsFired", 0);
     }
 }
