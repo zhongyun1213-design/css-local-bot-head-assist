@@ -5,31 +5,39 @@
 #include <sdktools>
 #include <cstrike>
 
-#define PLUGIN_VERSION "1.6.0"
+#define PLUGIN_VERSION "1.7.0"
 
 public Plugin myinfo =
 {
     name = "Local BOT Head Assist",
     author = "Codex",
-    description = "Aim assist: locks the visible enemy head nearest the crosshair; real weapon damage",
+    description = "Head-lock aim assist: manual key, plus auto-trigger when an enemy is under the crosshair (AWP auto-fires once per trigger); real weapon damage",
     version = PLUGIN_VERSION,
     url = "https://github.com/zhongyun1213-design/css-local-bot-head-assist"
 };
 
 bool held[MAXPLAYERS+1];
-int locked[MAXPLAYERS+1];   // userid of the currently locked target (0 = none)
+int locked[MAXPLAYERS+1];      // userid of the currently locked target (0 = none)
+bool autoMode[MAXPLAYERS+1];   // lock was started by the auto trigger (not the manual key)
+bool awpShotDone[MAXPLAYERS+1];
+float scopedSince[MAXPLAYERS+1];
+
+ConVar g_cvAutoTrigger;
 
 public void OnPluginStart()
 {
     RegConsoleCmd("+sm_bot_head", Down);
     RegConsoleCmd("-sm_bot_head", Up);
     HookEvent("round_start", Reset);
+    g_cvAutoTrigger = CreateConVar("sm_bot_head_autotrigger", "1", "Auto trigger: when an enemy is under the crosshair, automatically head-lock; AWP auto-fires one shot per trigger (1 = on, 0 = off)", FCVAR_NONE, true, 0.0, true, 1.0);
 }
 
 public void OnClientDisconnect(int client)
 {
     held[client] = false;
     locked[client] = 0;
+    autoMode[client] = false;
+    awpShotDone[client] = false;
 }
 
 public void Reset(Event e, const char[] n, bool b)
@@ -38,6 +46,8 @@ public void Reset(Event e, const char[] n, bool b)
     {
         held[i] = false;
         locked[i] = 0;
+        autoMode[i] = false;
+        awpShotDone[i] = false;
     }
 }
 
@@ -47,6 +57,8 @@ public Action Down(int c, int a)
     {
         held[c] = true;
         locked[c] = 0;
+        autoMode[c] = false;
+        awpShotDone[c] = false;
         LogMessage("AIM press client=%N(%d)", c, c);
     }
     return Plugin_Handled;
@@ -58,6 +70,8 @@ public Action Up(int c, int a)
     {
         held[c] = false;
         locked[c] = 0;
+        autoMode[c] = false;
+        awpShotDone[c] = false;
     }
     return Plugin_Handled;
 }
@@ -130,12 +144,94 @@ int PickTarget(int c, const float eye[3], const float fwd[3], const float right[
     return best;
 }
 
+// Trace along the crosshair (screen center) direction; return the living enemy
+// the player is aiming at, or 0 if the crosshair is on a wall/teammate/nothing.
+int CrosshairEnemy(int c, const float eye[3], const float fwd[3])
+{
+    float end[3];
+    end[0] = eye[0] + fwd[0] * 8192.0;
+    end[1] = eye[1] + fwd[1] * 8192.0;
+    end[2] = eye[2] + fwd[2] * 8192.0;
+    Handle tr = TR_TraceRayFilterEx(eye, end, MASK_SHOT, RayType_EndPoint, Filter, c);
+    int ent = TR_GetEntityIndex(tr);
+    delete tr;
+    if (ent > 0 && ent <= MaxClients && ent != c && IsClientInGame(ent) && IsPlayerAlive(ent))
+    {
+        int team = GetClientTeam(ent);
+        if (team >= 2 && team != GetClientTeam(c))
+        {
+            return ent;
+        }
+    }
+    return 0;
+}
+
+bool WeaponCanFire(int gun)
+{
+    if (HasEntProp(gun, Prop_Send, "m_iClip1") && GetEntProp(gun, Prop_Send, "m_iClip1") <= 0)
+    {
+        return false;
+    }
+    if (HasEntProp(gun, Prop_Send, "m_flNextPrimaryAttack"))
+    {
+        if (GetEntPropFloat(gun, Prop_Send, "m_flNextPrimaryAttack") > GetGameTime())
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// CS:S has no m_bIsScoped netprop; a zoomed player is visible through m_iFOV
+// (default is 90, scoped is 40 / 10 for the AWP).
+bool IsScoped(int c)
+{
+    if (HasEntProp(c, Prop_Send, "m_iFOV"))
+    {
+        int fov = GetEntProp(c, Prop_Send, "m_iFOV");
+        int def = HasEntProp(c, Prop_Send, "m_iDefaultFOV") ? GetEntProp(c, Prop_Send, "m_iDefaultFOV") : 90;
+        if (fov > 0 && def > 0 && fov != def)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 public Action OnPlayerRunCmd(int c, int &buttons, int &impulse, float vel[3], float angles[3], int &weapon)
 {
-    if (!held[c] || IsFakeClient(c) || !IsPlayerAlive(c) || GetClientTeam(c) < 2)
+    if (IsFakeClient(c) || !IsPlayerAlive(c) || GetClientTeam(c) < 2)
     {
+        locked[c] = 0;
+        autoMode[c] = false;
+        awpShotDone[c] = false;
         return Plugin_Continue;
     }
+    // Track how long the player has been zoomed: firing during the zoom-in
+    // transition is inaccurate even with the accuracy penalty zeroed.
+    if (IsScoped(c))
+    {
+        if (scopedSince[c] <= 0.0)
+        {
+            scopedSince[c] = GetGameTime();
+        }
+    }
+    else
+    {
+        scopedSince[c] = 0.0;
+    }
+    bool manual = held[c];
+    if (!manual && !g_cvAutoTrigger.BoolValue)
+    {
+        if (autoMode[c])
+        {
+            locked[c] = 0;
+            autoMode[c] = false;
+            awpShotDone[c] = false;
+        }
+        return Plugin_Continue;
+    }
+
     int gun = GetEntPropEnt(c, Prop_Send, "m_hActiveWeapon");
     if (gun <= MaxClients || !IsValidEntity(gun) || !HasEntProp(gun, Prop_Send, "m_iClip1"))
     {
@@ -153,14 +249,37 @@ public Action OnPlayerRunCmd(int c, int &buttons, int &impulse, float vel[3], fl
     GetAngleVectors(angles, fwd, right, up);
 
     int target = GetClientOfUserId(locked[c]);
-    // Keep the locked target until it dies, is hidden, or leaves the screen.
-    if (!CanTarget(c, target, eye, fwd, right, up, point))
+    if (manual)
     {
-        target = PickTarget(c, eye, fwd, right, up, point);
-        locked[c] = target > 0 ? GetClientUserId(target) : 0;
-        if (target > 0)
+        // Manual key (MOUSE5): keep the old behaviour - keep/choose the nearest
+        // visible on-screen enemy.
+        autoMode[c] = false;
+        if (!CanTarget(c, target, eye, fwd, right, up, point))
         {
-            LogMessage("AIM lock attacker=%N(%d) victim=%N(%d) bot=%d", c, c, target, target, IsFakeClient(target) ? 1 : 0);
+            target = PickTarget(c, eye, fwd, right, up, point);
+            locked[c] = target > 0 ? GetClientUserId(target) : 0;
+            if (target > 0)
+            {
+                LogMessage("AIM lock attacker=%N(%d) victim=%N(%d) bot=%d", c, c, target, target, IsFakeClient(target) ? 1 : 0);
+            }
+        }
+    }
+    else
+    {
+        // Auto trigger: keep the auto lock while the target stays alive and
+        // visible; otherwise wait for an enemy under the crosshair to trigger.
+        if (!(autoMode[c] && target > 0 && CanTarget(c, target, eye, fwd, right, up, point)))
+        {
+            autoMode[c] = false;
+            locked[c] = 0;
+            awpShotDone[c] = false;
+            target = CrosshairEnemy(c, eye, fwd);
+            if (target > 0 && CanTarget(c, target, eye, fwd, right, up, point))
+            {
+                locked[c] = GetClientUserId(target);
+                autoMode[c] = true;
+                LogMessage("AUTO trigger attacker=%N(%d) victim=%N(%d) bot=%d weapon=%s scoped=%d fov=%d def=%d", c, c, target, target, IsFakeClient(target) ? 1 : 0, classname, IsScoped(c) ? 1 : 0, HasEntProp(c, Prop_Send, "m_iFOV") ? GetEntProp(c, Prop_Send, "m_iFOV") : -1, HasEntProp(c, Prop_Send, "m_iDefaultFOV") ? GetEntProp(c, Prop_Send, "m_iDefaultFOV") : -1);
+            }
         }
     }
     if (target <= 0)
@@ -183,11 +302,32 @@ public Action OnPlayerRunCmd(int c, int &buttons, int &impulse, float vel[3], fl
     while (angles[1] > 180.0) angles[1] -= 360.0;
     while (angles[1] < -180.0) angles[1] += 360.0;
 
+    // AWP: fire one shot per trigger (as soon as the weapon is ready). Only while
+    // scoped: an unscoped AWP has a huge fixed spread that no accuracy-penalty
+    // reset can remove, so firing unscoped would only waste the shot.
+    if (!manual && autoMode[c] && !awpShotDone[c] && StrEqual(classname, "weapon_awp") && IsScoped(c) && (GetGameTime() - scopedSince[c] >= 0.35) && WeaponCanFire(gun))
+    {
+        awpShotDone[c] = true;
+        ClientCommand(c, "+attack");
+        CreateTimer(0.12, TimerReleaseAttack, GetClientUserId(c));
+        LogMessage("AUTO fire attacker=%N(%d) victim=%N(%d) weapon=%s", c, c, target, target, classname);
+    }
+
     TeleportEntity(c, NULL_VECTOR, angles, NULL_VECTOR);
     return Plugin_Changed;
 }
 
-// Only called while the aim key is held and a target is locked.
+public Action TimerReleaseAttack(Handle timer, any userid)
+{
+    int c = GetClientOfUserId(userid);
+    if (c > 0 && IsClientInGame(c))
+    {
+        ClientCommand(c, "-attack");
+    }
+    return Plugin_Stop;
+}
+
+// Only called while the aim key is held (or auto lock is active) and a target is locked.
 void ZeroRecoil(int c, int gun)
 {
     float zero[3] = {0.0, 0.0, 0.0};
