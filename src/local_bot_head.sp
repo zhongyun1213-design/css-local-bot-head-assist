@@ -5,7 +5,7 @@
 #include <sdktools>
 #include <cstrike>
 
-#define PLUGIN_VERSION "1.9.4"
+#define PLUGIN_VERSION "1.9.5"
 
 public Plugin myinfo =
 {
@@ -24,6 +24,7 @@ float scopedSince[MAXPLAYERS+1];
 bool autoAttackDown[MAXPLAYERS+1];      // our ClientCommand +attack is currently held
 float autoFireNextToggle[MAXPLAYERS+1];
 bool autoFireLogged[MAXPLAYERS+1];
+int awpSoundTick = -1;
 float awpNextFire[MAXPLAYERS+1];
 
 // Only the local host records scoped contacts. Slot stamps prevent stale replay.
@@ -45,6 +46,7 @@ public void OnPluginStart()
     RegConsoleCmd("+sm_bot_head", Down);
     RegConsoleCmd("-sm_bot_head", Up);
     HookEvent("round_start", Reset);
+    HookEvent("weapon_fire", OnAwpFire);
     g_cvAutoTrigger = CreateConVar("sm_bot_head_autotrigger", "1", "Auto trigger: when an enemy is under the crosshair, auto head-lock and auto fire; AWP is a pure scoped triggerbot (no aim snap, fires when ready) (1 = on, 0 = off)", FCVAR_NONE, true, 0.0, true, 1.0);
     g_cvAwpLag = CreateConVar("sm_bot_head_awp_lag", "-1", "Seconds of target history, -1 uses local interpolation settings", FCVAR_NONE, true, -1.0, true, 0.5);
     g_cvAwpSettle = CreateConVar("sm_bot_head_awp_settle", "0.1", "AWP triggerbot: seconds to wait after zooming in before firing (0 = fire immediately)", FCVAR_NONE, true, 0.0, true, 2.0);
@@ -78,6 +80,7 @@ public void OnClientDisconnect(int client)
 public void Reset(Event e, const char[] n, bool b)
 {
     lastTraceTick = -1;
+    awpSoundTick = -1;
     for (int i = 1; i <= MaxClients; i++)
     {
         StopAutoFire(i);
@@ -516,9 +519,25 @@ bool AwpTrigger(int c, const float eye[3], const float fwd[3], int gun, int &but
     }
     if (g_cvAwpZero.BoolValue) ZeroRecoil(c, gun);
     buttons |= IN_ATTACK;
+    awpSoundTick = tick;
     awpNextFire[c] = now + 0.06;
     LogMessage("AWP request tick=%d history=%d target=%d",tick,wait,id);
     return true;
+}
+
+// The local client did not predict the server-added attack. Replay its own
+// weapon sound only for the matching confirmed shot, never for a manual click.
+public void OnAwpFire(Event event, const char[] name, bool silent)
+{
+    if (awpSoundTick != GetGameTickCount()) return;
+    int c = GetClientOfUserId(event.GetInt("userid"));
+    if (c != 1 || !IsClientInGame(c) || IsFakeClient(c)) return;
+    char weapon[32];
+    event.GetString("weapon", weapon, sizeof(weapon));
+    if (!StrEqual(weapon, "awp") && !StrEqual(weapon, "weapon_awp")) return;
+    awpSoundTick = -1;
+    if (!EmitGameSoundToClient(c, "Weapon_AWP.Single", c))
+        LogError("Cannot resolve Weapon_AWP.Single");
 }
 
 // Only called while the aim key is held (or auto lock is active) and a target is locked.
