@@ -5,7 +5,7 @@
 #include <sdktools>
 #include <cstrike>
 
-#define PLUGIN_VERSION "1.9.0"
+#define PLUGIN_VERSION "1.9.1"
 
 #define HIST_MAX 40
 
@@ -37,6 +37,7 @@ int histCount[MAXPLAYERS+1];
 ConVar g_cvAutoTrigger;
 ConVar g_cvAwpLag;
 ConVar g_cvAwpSettle;
+ConVar g_cvAwpZero;
 
 public void OnPluginStart()
 {
@@ -46,6 +47,7 @@ public void OnPluginStart()
     g_cvAutoTrigger = CreateConVar("sm_bot_head_autotrigger", "1", "Auto trigger: when an enemy is under the crosshair, auto head-lock and auto fire; AWP is a pure scoped triggerbot (no aim snap, one shot per trigger) (1 = on, 0 = off)", FCVAR_NONE, true, 0.0, true, 1.0);
     g_cvAwpLag = CreateConVar("sm_bot_head_awp_lag", "0.031", "AWP triggerbot: seconds of client interpolation lag to compensate (the client renders enemies this much in the past; 0 = old server-current test)", FCVAR_NONE, true, 0.0, true, 0.5);
     g_cvAwpSettle = CreateConVar("sm_bot_head_awp_settle", "0.1", "AWP triggerbot: seconds to wait after zooming in before firing (0 = fire immediately)", FCVAR_NONE, true, 0.0, true, 2.0);
+    g_cvAwpZero = CreateConVar("sm_bot_head_awp_zero", "1", "AWP triggerbot: zero weapon accuracy penalty / view punch while the scoped crosshair is on an enemy so the instant shot is accurate after stopping (1 = on, 0 = off)", FCVAR_NONE, true, 0.0, true, 1.0);
 }
 
 void StopAutoFire(int c)
@@ -380,7 +382,10 @@ public Action OnPlayerRunCmd(int c, int &buttons, int &impulse, float vel[3], fl
 
     // Snap the view onto the target's head. Recoil (punch) and weapon inaccuracy are
     // zeroed for this tick so the shot goes exactly along the view: onto the head.
-    ZeroRecoil(c, gun);
+    if (g_cvAwpZero.BoolValue)
+    {
+        ZeroRecoil(c, gun);
+    }
     float dir[3];
     MakeVectorFromPoints(eye, point, dir);
     GetVectorAngles(dir, angles);
@@ -597,18 +602,19 @@ int AwpCrosshairTarget(int c, const float eye[3], const float fwd[3])
         }
         LaggedOrigin(t, lag, org);
         ClientBoxBounds(t, mins, maxs);
-        if (!RayHitsBox(eye, fwd, org, mins, maxs))
+        bool boxHit = RayHitsBox(eye, fwd, org, mins, maxs);
+        float frac = -1.0;
+        if (boxHit)
         {
-            continue;
+            float center[3];
+            center[0] = org[0] + (mins[0] + maxs[0]) * 0.5;
+            center[1] = org[1] + (mins[1] + maxs[1]) * 0.5;
+            center[2] = org[2] + (mins[2] + maxs[2]) * 0.5;
+            Handle tr = TR_TraceRayFilterEx(eye, center, MASK_SHOT, RayType_EndPoint, FilterWorldOnly, 0);
+            frac = TR_GetFraction(tr);
+            delete tr;
         }
-        float center[3];
-        center[0] = org[0] + (mins[0] + maxs[0]) * 0.5;
-        center[1] = org[1] + (mins[1] + maxs[1]) * 0.5;
-        center[2] = org[2] + (mins[2] + maxs[2]) * 0.5;
-        Handle tr = TR_TraceRayFilterEx(eye, center, MASK_SHOT, RayType_EndPoint, FilterWorldOnly, 0);
-        float frac = TR_GetFraction(tr);
-        delete tr;
-        if (frac >= 0.98)
+        if (boxHit && frac >= 0.98)
         {
             return t;
         }
@@ -630,6 +636,12 @@ void AwpTrigger(int c, const float eye[3], const float fwd[3], int gun, const ch
         awpOnTarget[c] = true;
         LogMessage("AWP trigger attacker=%N(%d) victim=%N(%d) weapon=%s t=%.3f", c, c, under, under, classname, GetGameTime());
     }
+    // Keep the shot accurate: while the scoped crosshair is on an enemy, zero the
+    // weapon accuracy penalty / player m_iShotsFired / view punch every tick, so
+    // that a shot fired right after a stop (or while moving) goes where the
+    // crosshair points. Without this, CS:S movement inaccuracy makes the instant
+    // trigger shot miss ("空枪").
+    ZeroRecoil(c, gun);
     // Fire whenever the (scoped) crosshair is on an enemy and the AWP is ready.
     // After a shot the bolt cycle blocks WeaponCanFire; when it is ready again and
     // the crosshair is still on an enemy, fire the next shot right away.
