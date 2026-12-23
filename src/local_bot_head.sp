@@ -5,9 +5,7 @@
 #include <sdktools>
 #include <cstrike>
 
-#define PLUGIN_VERSION "1.9.3"
-
-#define HIST_MAX 40
+#define PLUGIN_VERSION "1.9.4"
 
 public Plugin myinfo =
 {
@@ -21,8 +19,6 @@ public Plugin myinfo =
 bool held[MAXPLAYERS+1];
 int locked[MAXPLAYERS+1];      // userid of the currently locked target (0 = none)
 bool autoMode[MAXPLAYERS+1];   // lock was started by the auto trigger (not the manual key)
-bool awpShotDone[MAXPLAYERS+1];
-bool awpOnTarget[MAXPLAYERS+1];   // AWP triggerbot: crosshair currently on an enemy while scoped
 float scopedSince[MAXPLAYERS+1];
 
 bool autoAttackDown[MAXPLAYERS+1];      // our ClientCommand +attack is currently held
@@ -30,26 +26,30 @@ float autoFireNextToggle[MAXPLAYERS+1];
 bool autoFireLogged[MAXPLAYERS+1];
 float awpNextFire[MAXPLAYERS+1];
 
-float histTime[MAXPLAYERS+1][HIST_MAX];
-float histOrigin[MAXPLAYERS+1][HIST_MAX][3];
-int histCount[MAXPLAYERS+1];
+// Only the local host records scoped contacts. Slot stamps prevent stale replay.
+#define SAMPLES 80
+int sampleGroup[SAMPLES], sampleTick[SAMPLES], sampleUser[SAMPLES], lastTraceTick, firstTraceTick;
+float samplePoint[SAMPLES][3];
+ConVar interpCvar, rateCvar, ratioCvar;
 
 ConVar g_cvAutoTrigger;
 ConVar g_cvAwpLag;
 ConVar g_cvAwpSettle;
 ConVar g_cvAwpZero;
-ConVar g_cvAwpMargin;
 
 public void OnPluginStart()
 {
+    interpCvar = FindConVar("cl_interp");
+    rateCvar = FindConVar("cl_updaterate");
+    ratioCvar = FindConVar("cl_interp_ratio");
     RegConsoleCmd("+sm_bot_head", Down);
     RegConsoleCmd("-sm_bot_head", Up);
     HookEvent("round_start", Reset);
-    g_cvAutoTrigger = CreateConVar("sm_bot_head_autotrigger", "1", "Auto trigger: when an enemy is under the crosshair, auto head-lock and auto fire; AWP is a pure scoped triggerbot (no aim snap, one shot per trigger) (1 = on, 0 = off)", FCVAR_NONE, true, 0.0, true, 1.0);
-    g_cvAwpLag = CreateConVar("sm_bot_head_awp_lag", "0.031", "AWP triggerbot: seconds of client interpolation lag to compensate (the client renders enemies this much in the past; 0 = old server-current test)", FCVAR_NONE, true, 0.0, true, 0.5);
+    g_cvAutoTrigger = CreateConVar("sm_bot_head_autotrigger", "1", "Auto trigger: when an enemy is under the crosshair, auto head-lock and auto fire; AWP is a pure scoped triggerbot (no aim snap, fires when ready) (1 = on, 0 = off)", FCVAR_NONE, true, 0.0, true, 1.0);
+    g_cvAwpLag = CreateConVar("sm_bot_head_awp_lag", "-1", "Seconds of target history, -1 uses local interpolation settings", FCVAR_NONE, true, -1.0, true, 0.5);
     g_cvAwpSettle = CreateConVar("sm_bot_head_awp_settle", "0.1", "AWP triggerbot: seconds to wait after zooming in before firing (0 = fire immediately)", FCVAR_NONE, true, 0.0, true, 2.0);
     g_cvAwpZero = CreateConVar("sm_bot_head_awp_zero", "1", "AWP triggerbot: zero weapon accuracy penalty / view punch while the scoped crosshair is on an enemy so the instant shot is accurate after stopping (1 = on, 0 = off)", FCVAR_NONE, true, 0.0, true, 1.0);
-    g_cvAwpMargin = CreateConVar("sm_bot_head_awp_margin", "4.0", "AWP triggerbot: shrink the enemy collision box by this many units on the sides and bottom before testing the crosshair (the collision box is larger than the real hitboxes; 0 = old full box)", FCVAR_NONE, true, 0.0, true, 12.0);
+    CreateConVar("sm_bot_head_awp_margin", "4", "Legacy setting, unused with hitbox traces");
 }
 
 void StopAutoFire(int c)
@@ -66,26 +66,26 @@ void StopAutoFire(int c)
 
 public void OnClientDisconnect(int client)
 {
+    scopedSince[client] = 0.0;
+    awpNextFire[client] = 0.0;
+    lastTraceTick = -1;
     held[client] = false;
     locked[client] = 0;
     autoMode[client] = false;
-    awpShotDone[client] = false;
-    awpOnTarget[client] = false;
     autoAttackDown[client] = false;
 }
 
 public void Reset(Event e, const char[] n, bool b)
 {
+    lastTraceTick = -1;
     for (int i = 1; i <= MaxClients; i++)
     {
         StopAutoFire(i);
         held[i] = false;
         locked[i] = 0;
         autoMode[i] = false;
-        awpShotDone[i] = false;
-        awpOnTarget[i] = false;
         autoFireLogged[i] = false;
-        histCount[i] = 0;
+        scopedSince[i] = 0.0;
         awpNextFire[i] = 0.0;
     }
 }
@@ -97,8 +97,6 @@ public Action Down(int c, int a)
         held[c] = true;
         locked[c] = 0;
         autoMode[c] = false;
-        awpShotDone[c] = false;
-        awpOnTarget[c] = false;
         LogMessage("AIM press client=%N(%d)", c, c);
     }
     return Plugin_Handled;
@@ -111,8 +109,6 @@ public Action Up(int c, int a)
         held[c] = false;
         locked[c] = 0;
         autoMode[c] = false;
-        awpShotDone[c] = false;
-        awpOnTarget[c] = false;
         autoAttackDown[c] = false;
     }
     return Plugin_Handled;
@@ -262,14 +258,12 @@ bool IsAutoWeapon(const char[] cls)
 
 public Action OnPlayerRunCmd(int c, int &buttons, int &impulse, float vel[3], float angles[3], int &weapon)
 {
-    RecordHistory();
+
     if (IsFakeClient(c) || !IsPlayerAlive(c) || GetClientTeam(c) < 2)
     {
         StopAutoFire(c);
         locked[c] = 0;
         autoMode[c] = false;
-        awpShotDone[c] = false;
-        awpOnTarget[c] = false;
         autoFireLogged[c] = false;
         return Plugin_Continue;
     }
@@ -294,8 +288,6 @@ public Action OnPlayerRunCmd(int c, int &buttons, int &impulse, float vel[3], fl
             StopAutoFire(c);
             locked[c] = 0;
             autoMode[c] = false;
-            awpShotDone[c] = false;
-            awpOnTarget[c] = false;
             autoFireLogged[c] = false;
         }
         return Plugin_Continue;
@@ -319,11 +311,7 @@ public Action OnPlayerRunCmd(int c, int &buttons, int &impulse, float vel[3], fl
     GetClientEyePosition(c, eye);
     GetAngleVectors(angles, fwd, right, up);
 
-    // AWP: pure scoped triggerbot for holding an angle. NO aim assist, NO angle
-    // change, NO recoil change: the player keeps their own aim/lead. While scoped,
-    // if the crosshair ray is on a living enemy, fire one shot; re-arm only after
-    // the crosshair leaves the enemy (or it dies). Also waits for the scope to
-    // settle (a just-zoomed AWP would shoot off target).
+    // Only the automatic AWP path uses scoped hit testing.
     if (!manual && StrEqual(classname, "weapon_awp"))
     {
         if (autoMode[c] || locked[c] != 0 || autoAttackDown[c])
@@ -333,10 +321,10 @@ public Action OnPlayerRunCmd(int c, int &buttons, int &impulse, float vel[3], fl
             locked[c] = 0;
             autoFireLogged[c] = false;
         }
-        AwpTrigger(c, eye, fwd, gun, classname);
+        if (AwpTrigger(c, eye, fwd, gun, buttons))
+            return Plugin_Changed;
         return Plugin_Continue;
     }
-    awpOnTarget[c] = false;
 
     int target = GetClientOfUserId(locked[c]);
     if (manual)
@@ -364,8 +352,6 @@ public Action OnPlayerRunCmd(int c, int &buttons, int &impulse, float vel[3], fl
             StopAutoFire(c);
             autoMode[c] = false;
             locked[c] = 0;
-            awpShotDone[c] = false;
-            awpOnTarget[c] = false;
             autoFireLogged[c] = false;
             target = CrosshairEnemy(c, eye, fwd);
             if (target > 0 && CanTarget(c, target, eye, fwd, right, up, point))
@@ -444,246 +430,95 @@ public Action OnPlayerRunCmd(int c, int &buttons, int &impulse, float vel[3], fl
     return Plugin_Changed;
 }
 
-public bool FilterWorldOnly(int entity, int mask, any data)
+float LocalDelay()
 {
-    return entity <= 0 || entity > MaxClients;
+    if (g_cvAwpLag.FloatValue >= 0.0) return g_cvAwpLag.FloatValue;
+    if (interpCvar == null || rateCvar == null || ratioCvar == null) return 0.1;
+    float interp = interpCvar.FloatValue;
+    float rate = rateCvar.FloatValue;
+    float ratio = ratioCvar.FloatValue;
+    if (rate > 0.0 && ratio/rate > interp) interp = ratio/rate;
+    return interp;
 }
 
-// Record every living client's origin each tick so the AWP trigger can test the
-// crosshair against the position the client actually renders: interpolation lags
-// the server state by cl_interp (0.031 on this setup), which is why a raw
-// server-side trace sees a peeking enemy a bit before the player's screen does.
-void RecordHistory()
+bool AwpTrigger(int c, const float eye[3], const float fwd[3], int gun, int &buttons)
 {
+    if (IsDedicatedServer() || c != 1 || !IsScoped(c) || (buttons & (IN_ATTACK|IN_ATTACK2|IN_RELOAD)))
+        return false;
+    int fov = GetEntProp(c, Prop_Send, "m_iFOV");
+    if (fov != 40 && fov != 10) return false;
     float now = GetGameTime();
-    for (int i = 1; i <= MaxClients; i++)
-    {
-        if (!IsClientInGame(i) || !IsPlayerAlive(i))
-        {
-            histCount[i] = 0;
-            continue;
-        }
-        if (histCount[i] > 0 && now - histTime[i][HIST_MAX - 1] < 0.004)
-        {
-            continue;
-        }
-        for (int j = 0; j < HIST_MAX - 1; j++)
-        {
-            histTime[i][j] = histTime[i][j + 1];
-            histOrigin[i][j][0] = histOrigin[i][j + 1][0];
-            histOrigin[i][j][1] = histOrigin[i][j + 1][1];
-            histOrigin[i][j][2] = histOrigin[i][j + 1][2];
-        }
-        histTime[i][HIST_MAX - 1] = now;
-        GetClientAbsOrigin(i, histOrigin[i][HIST_MAX - 1]);
-        if (histCount[i] < HIST_MAX)
-        {
-            histCount[i]++;
-        }
-    }
-}
+    if (now < awpNextFire[c] || !WeaponCanFire(gun))
+        return false;
+    if (GetEntPropFloat(c, Prop_Send, "m_flNextAttack") > now) return false;
+    float speed[3];
+    GetEntPropVector(c, Prop_Data, "m_vecAbsVelocity", speed);
+    if (!(GetEntityFlags(c) & FL_ONGROUND) || GetVectorLength(speed) > 30.0)
+        return false;
 
-// Origin of client t as the client's own screen would show it: server state
-// `lag` seconds ago, linearly interpolated between the two recorded ticks.
-void LaggedOrigin(int t, float lag, float out[3])
-{
-    int n = histCount[t];
-    float now = GetGameTime();
-    if (n <= 0 || lag <= 0.0 || now - histTime[t][HIST_MAX - 1] > 0.3)
+    int tick = GetGameTickCount();
+    if (tick != lastTraceTick && tick != lastTraceTick + 1)
+        firstTraceTick = tick;
+    lastTraceTick = tick;
+    int slot = tick % SAMPLES;
+    sampleTick[slot] = tick;
+    sampleUser[slot] = 0;
+    float end[3];
+    for (int i=0; i<3; i++) end[i] = eye[i] + fwd[i]*8192.0;
+    Handle tr = TR_TraceRayFilterEx(eye, end, MASK_SHOT, RayType_EndPoint, Filter, c);
+    int ent = TR_GetEntityIndex(tr);
+    int hg = TR_GetHitGroup(tr);
+    float distance = TR_GetFraction(tr)*8192.0;
+    if (ent > 0 && ent <= MaxClients && IsClientInGame(ent) && IsFakeClient(ent)
+        && IsPlayerAlive(ent) && GetClientTeam(ent) != GetClientTeam(c) && hg >= 1 && hg <= 7)
     {
-        GetClientAbsOrigin(t, out);
-        return;
+        sampleUser[slot] = GetClientUserId(ent);
+        sampleGroup[slot] = hg;
+        TR_GetEndPosition(samplePoint[slot], tr);
     }
-    float want = now - lag;
-    int first = HIST_MAX - n;
-    if (want <= histTime[t][first])
-    {
-        out[0] = histOrigin[t][first][0];
-        out[1] = histOrigin[t][first][1];
-        out[2] = histOrigin[t][first][2];
-        return;
-    }
-    int idx = HIST_MAX - 1;
-    for (int j = HIST_MAX - 1; j >= first; j--)
-    {
-        if (histTime[t][j] <= want)
-        {
-            idx = j;
-            break;
-        }
-    }
-    int j2 = (idx < HIST_MAX - 1) ? idx + 1 : idx;
-    float t0 = histTime[t][idx];
-    float t1 = histTime[t][j2];
-    float f = (t1 > t0) ? (want - t0) / (t1 - t0) : 0.0;
-    if (f < 0.0) f = 0.0;
-    if (f > 1.0) f = 1.0;
-    for (int a = 0; a < 3; a++)
-    {
-        out[a] = histOrigin[t][idx][a] + (histOrigin[t][j2][a] - histOrigin[t][idx][a]) * f;
-    }
-}
+    delete tr;
 
-bool RayHitsBox(const float eye[3], const float fwd[3], const float origin[3], const float mins[3], const float maxs[3])
-{
-    float tmin = -1.0e9;
-    float tmax = 1.0e9;
-    for (int a = 0; a < 3; a++)
-    {
-        float mn = origin[a] + mins[a];
-        float mx = origin[a] + maxs[a];
-        if (FloatAbs(fwd[a]) < 1.0e-6)
-        {
-            if (eye[a] < mn || eye[a] > mx)
-            {
-                return false;
-            }
-            continue;
-        }
-        float t1 = (mn - eye[a]) / fwd[a];
-        float t2 = (mx - eye[a]) / fwd[a];
-        if (t1 > t2)
-        {
-            float tmp = t1;
-            t1 = t2;
-            t2 = tmp;
-        }
-        if (t1 > tmin) tmin = t1;
-        if (t2 < tmax) tmax = t2;
-        if (tmin > tmax)
-        {
-            return false;
-        }
-    }
-    return tmax > 0.0;
-}
+    if (now-scopedSince[c] < g_cvAwpSettle.FloatValue) return false;
 
-void ClientBoxBounds(int t, float mins[3], float maxs[3])
-{
-    mins[0] = -16.0; mins[1] = -16.0; mins[2] = 0.0;
-    maxs[0] = 16.0; maxs[1] = 16.0; maxs[2] = 72.0;
-    if (HasEntProp(t, Prop_Data, "m_vecMaxs"))
+    // Match two adjacent real hitbox samples at the estimated display time.
+    // For stationary targets a fresh ray is sufficient, even after a flick.
+    int wait = RoundToNearest(LocalDelay()/GetTickInterval());
+    if (wait < 0 || wait >= SAMPLES-1) return false;
+    if (sampleUser[slot])
     {
-        float mx[3];
-        GetEntPropVector(t, Prop_Data, "m_vecMaxs", mx);
-        if (mx[2] > 30.0 && mx[2] < 100.0 && mx[0] > 4.0 && mx[1] > 4.0)
+        GetEntPropVector(ent, Prop_Data, "m_vecAbsVelocity", speed);
+        if (GetVectorLength(speed) < 1.0) wait = 0;
+    }
+    int at = tick-wait;
+    if (at < firstTraceTick || at <= 0) return false;
+    int old = at % SAMPLES;
+    int id = sampleUser[old];
+    if (!id || sampleTick[old] != at) return false;
+    int target = GetClientOfUserId(id);
+    if (!target || !IsPlayerAlive(target) || !IsFakeClient(target) || GetClientTeam(target)==GetClientTeam(c))
+        return false;
+    if (wait > 0)
+    {
+        int prev = (at-1) % SAMPLES;
+        if (at <= firstTraceTick || sampleTick[prev] != at-1 || sampleUser[prev] != id) return false;
+        // A leading arm is a narrow contact. Require one extra sample there.
+        if (sampleGroup[old] == 4 || sampleGroup[old] == 5)
         {
-            maxs[0] = mx[0]; maxs[1] = mx[1]; maxs[2] = mx[2];
+            if (at-2 < firstTraceTick || at < 2 || sampleUser[(at-2)%SAMPLES] != id) return false;
         }
+        // Cancel a previous line of sight after a flick, a strafe, or new cover.
+        float delta[3], offset[3];
+        MakeVectorFromPoints(eye, samplePoint[old], delta);
+        float depth = GetVectorDotProduct(delta, fwd);
+        if (depth <= 0.0 || (ent != target && distance < depth)) return false;
+        for (int i=0; i<3; i++) offset[i] = delta[i] - depth*fwd[i];
+        if (GetVectorLength(offset) > 2.0) return false;
     }
-    if (HasEntProp(t, Prop_Data, "m_vecMins"))
-    {
-        float mn[3];
-        GetEntPropVector(t, Prop_Data, "m_vecMins", mn);
-        if (mn[2] > -10.0 && mn[2] < 10.0)
-        {
-            mins[0] = mn[0]; mins[1] = mn[1]; mins[2] = mn[2];
-        }
-    }
-}
-
-// Enemy under the AWP crosshair as the player's own screen shows it (using the
-// interpolation-lagged enemy position instead of the server-current one).
-int AwpCrosshairTarget(int c, const float eye[3], const float fwd[3])
-{
-    float lag = g_cvAwpLag.FloatValue;
-    float org[3], mins[3], maxs[3];
-    for (int t = 1; t <= MaxClients; t++)
-    {
-        if (t == c || !IsClientInGame(t) || !IsPlayerAlive(t))
-        {
-            continue;
-        }
-        int team = GetClientTeam(t);
-        if (team < 2 || team == GetClientTeam(c))
-        {
-            continue;
-        }
-        LaggedOrigin(t, lag, org);
-        ClientBoxBounds(t, mins, maxs);
-        // The collision box is bigger than the real hitboxes (32x32 column):
-        // shrink it on the sides and bottom so the crosshair must be well inside
-        // the body before we call it "on target". The top is kept because the
-        // head aim point sits at the top edge of the box.
-        float margin = g_cvAwpMargin.FloatValue;
-        float tMins[3], tMaxs[3];
-        tMins[0] = mins[0] + margin;
-        tMins[1] = mins[1] + margin;
-        tMins[2] = mins[2] + margin;
-        tMaxs[0] = maxs[0] - margin;
-        tMaxs[1] = maxs[1] - margin;
-        tMaxs[2] = maxs[2];
-        if (tMaxs[0] - tMins[0] < 2.0 || tMaxs[1] - tMins[1] < 2.0 || tMaxs[2] - tMins[2] < 4.0)
-        {
-            for (int k = 0; k < 3; k++)
-            {
-                tMins[k] = mins[k];
-                tMaxs[k] = maxs[k];
-            }
-        }
-        bool boxHit = RayHitsBox(eye, fwd, org, tMins, tMaxs);
-        float frac = -1.0;
-        if (boxHit)
-        {
-            float center[3];
-            center[0] = org[0] + (mins[0] + maxs[0]) * 0.5;
-            center[1] = org[1] + (mins[1] + maxs[1]) * 0.5;
-            center[2] = org[2] + (mins[2] + maxs[2]) * 0.5;
-            Handle tr = TR_TraceRayFilterEx(eye, center, MASK_SHOT, RayType_EndPoint, FilterWorldOnly, 0);
-            frac = TR_GetFraction(tr);
-            delete tr;
-        }
-        if (boxHit && frac >= 0.98)
-        {
-            return t;
-        }
-    }
-    return 0;
-}
-
-void AwpTrigger(int c, const float eye[3], const float fwd[3], int gun, const char[] classname)
-{
-    bool scoped = IsScoped(c);
-    int under = scoped ? AwpCrosshairTarget(c, eye, fwd) : 0;
-    if (!scoped || under <= 0)
-    {
-        awpOnTarget[c] = false;
-        return;
-    }
-    if (!awpOnTarget[c])
-    {
-        awpOnTarget[c] = true;
-        LogMessage("AWP trigger attacker=%N(%d) victim=%N(%d) weapon=%s t=%.3f", c, c, under, under, classname, GetGameTime());
-    }
-    // Keep the shot accurate: while the scoped crosshair is on an enemy, zero the
-    // weapon accuracy penalty / player m_iShotsFired / view punch every tick, so
-    // that a shot fired right after a stop (or while moving) goes where the
-    // crosshair points. Without this, CS:S movement inaccuracy makes the instant
-    // trigger shot miss ("空枪").
-    if (g_cvAwpZero.BoolValue)
-    {
-        ZeroRecoil(c, gun);
-    }
-    // Fire whenever the (scoped) crosshair is on an enemy and the AWP is ready.
-    // After a shot the bolt cycle blocks WeaponCanFire; when it is ready again and
-    // the crosshair is still on an enemy, fire the next shot right away.
-    if ((GetGameTime() - scopedSince[c] >= g_cvAwpSettle.FloatValue) && GetGameTime() >= awpNextFire[c] && WeaponCanFire(gun))
-    {
-        awpNextFire[c] = GetGameTime() + 0.15;
-        ClientCommand(c, "+attack");
-        CreateTimer(0.12, TimerReleaseAttack, GetClientUserId(c));
-        LogMessage("AUTO fire attacker=%N(%d) victim=%N(%d) weapon=%s t=%.3f", c, c, under, under, classname, GetGameTime());
-    }
-}
-
-public Action TimerReleaseAttack(Handle timer, any userid)
-{
-    int c = GetClientOfUserId(userid);
-    if (c > 0 && IsClientInGame(c))
-    {
-        ClientCommand(c, "-attack");
-    }
-    return Plugin_Stop;
+    if (g_cvAwpZero.BoolValue) ZeroRecoil(c, gun);
+    buttons |= IN_ATTACK;
+    awpNextFire[c] = now + 0.06;
+    LogMessage("AWP request tick=%d history=%d target=%d",tick,wait,id);
+    return true;
 }
 
 // Only called while the aim key is held (or auto lock is active) and a target is locked.
