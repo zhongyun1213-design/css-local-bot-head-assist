@@ -5,7 +5,7 @@
 #include <sdktools>
 #include <cstrike>
 
-#define PLUGIN_VERSION "1.9.1"
+#define PLUGIN_VERSION "1.9.2"
 
 #define HIST_MAX 40
 
@@ -38,6 +38,7 @@ ConVar g_cvAutoTrigger;
 ConVar g_cvAwpLag;
 ConVar g_cvAwpSettle;
 ConVar g_cvAwpZero;
+ConVar g_cvAwpMargin;
 
 public void OnPluginStart()
 {
@@ -48,6 +49,7 @@ public void OnPluginStart()
     g_cvAwpLag = CreateConVar("sm_bot_head_awp_lag", "0.031", "AWP triggerbot: seconds of client interpolation lag to compensate (the client renders enemies this much in the past; 0 = old server-current test)", FCVAR_NONE, true, 0.0, true, 0.5);
     g_cvAwpSettle = CreateConVar("sm_bot_head_awp_settle", "0.1", "AWP triggerbot: seconds to wait after zooming in before firing (0 = fire immediately)", FCVAR_NONE, true, 0.0, true, 2.0);
     g_cvAwpZero = CreateConVar("sm_bot_head_awp_zero", "1", "AWP triggerbot: zero weapon accuracy penalty / view punch while the scoped crosshair is on an enemy so the instant shot is accurate after stopping (1 = on, 0 = off)", FCVAR_NONE, true, 0.0, true, 1.0);
+    g_cvAwpMargin = CreateConVar("sm_bot_head_awp_margin", "4.0", "AWP triggerbot: shrink the enemy collision box by this many units on the sides and bottom before testing the crosshair (the collision box is larger than the real hitboxes; 0 = old full box)", FCVAR_NONE, true, 0.0, true, 12.0);
 }
 
 void StopAutoFire(int c)
@@ -602,7 +604,27 @@ int AwpCrosshairTarget(int c, const float eye[3], const float fwd[3])
         }
         LaggedOrigin(t, lag, org);
         ClientBoxBounds(t, mins, maxs);
-        bool boxHit = RayHitsBox(eye, fwd, org, mins, maxs);
+        // The collision box is bigger than the real hitboxes (32x32 column):
+        // shrink it on the sides and bottom so the crosshair must be well inside
+        // the body before we call it "on target". The top is kept because the
+        // head aim point sits at the top edge of the box.
+        float margin = g_cvAwpMargin.FloatValue;
+        float tMins[3], tMaxs[3];
+        tMins[0] = mins[0] + margin;
+        tMins[1] = mins[1] + margin;
+        tMins[2] = mins[2] + margin;
+        tMaxs[0] = maxs[0] - margin;
+        tMaxs[1] = maxs[1] - margin;
+        tMaxs[2] = maxs[2];
+        if (tMaxs[0] - tMins[0] < 2.0 || tMaxs[1] - tMins[1] < 2.0 || tMaxs[2] - tMins[2] < 4.0)
+        {
+            for (int k = 0; k < 3; k++)
+            {
+                tMins[k] = mins[k];
+                tMaxs[k] = maxs[k];
+            }
+        }
+        bool boxHit = RayHitsBox(eye, fwd, org, tMins, tMaxs);
         float frac = -1.0;
         if (boxHit)
         {
