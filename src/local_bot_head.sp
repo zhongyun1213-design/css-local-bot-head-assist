@@ -5,7 +5,7 @@
 #include <sdktools>
 #include <cstrike>
 
-#define PLUGIN_VERSION "1.9.2"
+#define PLUGIN_VERSION "1.9.3"
 
 #define HIST_MAX 40
 
@@ -384,10 +384,7 @@ public Action OnPlayerRunCmd(int c, int &buttons, int &impulse, float vel[3], fl
 
     // Snap the view onto the target's head. Recoil (punch) and weapon inaccuracy are
     // zeroed for this tick so the shot goes exactly along the view: onto the head.
-    if (g_cvAwpZero.BoolValue)
-    {
-        ZeroRecoil(c, gun);
-    }
+    ZeroRecoil(c, gun);
     float dir[3];
     MakeVectorFromPoints(eye, point, dir);
     GetVectorAngles(dir, angles);
@@ -663,7 +660,10 @@ void AwpTrigger(int c, const float eye[3], const float fwd[3], int gun, const ch
     // that a shot fired right after a stop (or while moving) goes where the
     // crosshair points. Without this, CS:S movement inaccuracy makes the instant
     // trigger shot miss ("空枪").
-    ZeroRecoil(c, gun);
+    if (g_cvAwpZero.BoolValue)
+    {
+        ZeroRecoil(c, gun);
+    }
     // Fire whenever the (scoped) crosshair is on an enemy and the AWP is ready.
     // After a shot the bolt cycle blocks WeaponCanFire; when it is ready again and
     // the crosshair is still on an enemy, fire the next shot right away.

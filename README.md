@@ -1,8 +1,14 @@
 # CSS Local BOT Head Assist
 
-Counter-Strike: Source 的爆头辅助（1.9.2）。两种用法：**自动扳机**（默认，什么都不用按——准星压到敌人就自动锁头并自动开火），或原来的**按住 MOUSE5 手动锁头**。锁头期间每帧清零后坐力与武器散布，让每一发都精确落在头部瞄准点上。伤害完全交给游戏引擎按武器真实数值结算。
+Counter-Strike: Source 的爆头辅助（1.9.3）。两种用法：**自动扳机**（默认，什么都不用按——准星压到敌人就自动锁头并自动开火），或原来的**按住 MOUSE5 手动锁头**。锁头期间每帧清零后坐力与武器散布，让每一发都精确落在头部瞄准点上。伤害完全交给游戏引擎按武器真实数值结算。
 
 需要 CSS 与 SourceMod。监听服务器和独立服务器都可用，公开（public/listed）BOT 房里有其他真人加入时也生效。
+
+## 1.9.3 更新：修正 `sm_bot_head_awp_zero` 的接线（bugfix）
+
+- 1.9.1/1.9.2 里这个 cvar 打补丁时接错了调用点：它被接到了非 AWP 锁头路径的 `ZeroRecoil` 上，而 AWP 的 `ZeroRecoil` 仍然是无条件执行的 → 把 `sm_bot_head_awp_zero` 设 0 实际没有关掉 AWP 的清散布，反而会让其它武器的锁头不清后坐力/散布。
+- 1.9.3：AWP 的 `ZeroRecoil(c,gun)` 用 `g_cvAwpZero.BoolValue` 包起来；非 AWP 锁头路径恢复为无条件 `ZeroRecoil(c,gun)`。默认值 1 时行为和 1.9.1/1.9.2 完全一样。
+- 冒烟实测（de_dust2，5000 HP BOT，准星对头）：`AWP trigger t=55.110 → AUTO fire t=55.215 → HTFIRE → HTDMG victim=2 dmg=458.0 type=0x40001002 hs=1`。
 
 ## 1.9.2 更新：AWP 扳机的「准星在人身上」判定收紧
 
@@ -59,6 +65,7 @@ Counter-Strike: Source 的爆头辅助（1.9.2）。两种用法：**自动扳�
 
 ## 历史更新
 
+- **1.9.3**：修正 `sm_bot_head_awp_zero` 接错调用点的 bug（AWP 的 ZeroRecoil 这才真正受它控制）。
 - **1.9.2**：AWP 触发判定的碰撞盒左右/底部各内收 4 单位（`sm_bot_head_awp_margin`），不再在方柱边角提前开火。
 - **1.9.1**：AWP 开镜+准星在敌人身上时每帧清零 `m_fAccuracyPenalty` / `m_iShotsFired` / 视角后坐力，修急停后自动开枪的「空枪」；新 cvar `sm_bot_head_awp_zero`。
 - **1.9.0**：AWP 扳机加速（settle 0.8→0.1 秒）、去掉「必须移开准星再回来」的锁死、加 `cl_interp` 插值补偿命中测试（`sm_bot_head_awp_lag`）。
